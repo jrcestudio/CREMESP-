@@ -12,6 +12,9 @@
 --     exata do orçamento assinado (itens, quantidades, diárias, valores e arquivos anexados) e o
 --     hash SHA-256 desse conteúdo. O registro não pode ser alterado nem apagado.
 --   * Pedir ajuste, mensagens e nota fiscal continuam como antes, sem assinatura.
+--   * Itens lançados em mais de uma parcela no mesmo evento (mesmo item com qtd. e diárias diferentes)
+--     aparecem uma linha por parcela no orçamento assinado. Se você já tinha rodado este arquivo,
+--     rode de novo para ativar isso; assinaturas antigas continuam conferindo normalmente.
 --   * A coluna "metodo" e as colunas provedor_* deixam pronto para, no futuro, usar ZapSign ou
 --     Clicksign (assinatura avançada) sem mudar a tabela.
 
@@ -128,16 +131,29 @@ returns jsonb language sql stable security definer set search_path = public as $
   ev as (
     select dados from public.registros where colecao = 'eventos' and id = p_evento
   ),
+  -- Cada item do evento pode ter várias parcelas (mesmo item com qtd. e diárias diferentes):
+  -- a 1ª fica nos campos qtd/diarias do item e as demais na lista "parcelas".
+  parcelas as (
+    select l.key as item_id, 0::bigint as n, l.value as p
+    from ev, jsonb_each(coalesce(ev.dados -> 'linhas', '{}'::jsonb)) l
+    union all
+    select l.key, x.n, x.p
+    from ev, jsonb_each(coalesce(ev.dados -> 'linhas', '{}'::jsonb)) l,
+      jsonb_array_elements(case when jsonb_typeof(l.value -> 'parcelas') = 'array' then l.value -> 'parcelas' else '[]'::jsonb end)
+        with ordinality as x(p, n)
+  ),
   linhas as (
     select
-      coalesce(i.dados ->> 'codigo', l.key) as codigo,
+      coalesce(i.dados ->> 'codigo', pa.item_id) as codigo,
       coalesce(i.dados ->> 'descricao', '') as descricao,
       coalesce(i.dados ->> 'unidade', '') as unidade,
-      greatest(0, coalesce((l.value ->> 'qtd')::numeric, 0)) as qtd,
-      greatest(0, coalesce((l.value ->> 'diarias')::numeric, 0)) as diarias,
-      coalesce((i.dados ->> 'valorUnitario')::numeric, 0) as unitario
-    from ev, jsonb_each(coalesce(ev.dados -> 'linhas', '{}'::jsonb)) l
-    left join public.registros i on i.colecao = 'itens' and i.id = l.key
+      greatest(0, coalesce((pa.p ->> 'qtd')::numeric, 0)) as qtd,
+      greatest(0, coalesce((pa.p ->> 'diarias')::numeric, 0)) as diarias,
+      coalesce((i.dados ->> 'valorUnitario')::numeric, 0) as unitario,
+      coalesce(pa.p ->> 'obs', '') as obs,
+      pa.n
+    from parcelas pa
+    left join public.registros i on i.colecao = 'itens' and i.id = pa.item_id
   ),
   validas as (
     select *, round(qtd * diarias * unitario, 2) as subtotal from linhas where qtd * diarias > 0
@@ -160,7 +176,8 @@ returns jsonb language sql stable security definer set search_path = public as $
       select jsonb_agg(jsonb_build_object(
         'codigo', codigo, 'descricao', descricao, 'unidade', unidade,
         'qtd', qtd, 'diarias', diarias, 'valorUnitario', unitario, 'subtotal', subtotal
-      ) order by (case when codigo ~ '^\d+$' then codigo::numeric end) nulls last, codigo)
+      ) || case when obs <> '' then jsonb_build_object('obs', obs) else '{}'::jsonb end
+        order by (case when codigo ~ '^\d+$' then codigo::numeric end) nulls last, codigo, n)
       from validas
     ), '[]'::jsonb),
     'total', coalesce((select sum(subtotal) from validas), 0)
