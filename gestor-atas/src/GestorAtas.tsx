@@ -104,9 +104,20 @@ interface AtaInfo {
 
 type StatusEvento = 'simulacao' | 'aprovado';
 
-interface LinhaEvento {
+/** Uma parcela do item no evento: quantidade × diárias (o mesmo item pode ter várias, com regimes diferentes) */
+interface Parcela {
   qtd: number;
   diarias: number;
+  /** Descrição curta opcional da parcela (ex.: "efetivo 4 diárias") */
+  obs?: string;
+}
+
+/**
+ * Item da Ata dentro do evento. A 1ª parcela fica nos próprios campos qtd/diarias (formato antigo,
+ * então simulações antigas continuam valendo); as demais parcelas do mesmo item ficam em `parcelas`.
+ */
+interface LinhaEvento extends Parcela {
+  parcelas?: Parcela[];
 }
 
 interface Evento {
@@ -123,6 +134,8 @@ interface Evento {
   protocolo?: string;
   orcamentoRecebidoEm?: string;
   linhas: Record<string, LinhaEvento>;
+  /** Valor total informado na proposta do fornecedor, só para conferência (não altera o saldo) */
+  valorProposta?: number;
   atualizadoEm: string;
   confirmadoEm?: string;
   /** Etapa do andamento (fluxo com o fornecedor, diretoria, protocolo e pagamento) */
@@ -557,8 +570,61 @@ function valorPorExtenso(valor: number): string {
 
 const uid = (p: string) => `${p}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 
+function consumoParcela(p: Parcela): number {
+  return Math.max(0, p.qtd || 0) * Math.max(0, p.diarias || 0);
+}
+
+/** Todas as parcelas do item no evento, da 1ª (campos qtd/diarias) às adicionais */
+function parcelasDe(l: LinhaEvento): Parcela[] {
+  const primeira: Parcela = { qtd: l.qtd, diarias: l.diarias, ...(l.obs ? { obs: l.obs } : {}) };
+  return [primeira, ...(Array.isArray(l.parcelas) ? l.parcelas : [])];
+}
+
+/** Monta o item a partir da lista de parcelas (a 1ª volta para os campos qtd/diarias) */
+function linhaDeParcelas(ps: Parcela[]): LinhaEvento {
+  const [p0, ...resto] = ps;
+  const l: LinhaEvento = { qtd: p0.qtd, diarias: p0.diarias };
+  if (p0.obs) l.obs = p0.obs;
+  if (resto.length > 0) l.parcelas = resto.map((p) => ({ qtd: p.qtd, diarias: p.diarias, ...(p.obs ? { obs: p.obs } : {}) }));
+  return l;
+}
+
+/** Consumo total do item no evento (soma das parcelas) */
 function consumoLinha(l: LinhaEvento): number {
-  return Math.max(0, l.qtd || 0) * Math.max(0, l.diarias || 0);
+  return parcelasDe(l).reduce((s, p) => s + consumoParcela(p), 0);
+}
+
+interface ParcelaDetalhada {
+  it: ItemAta;
+  p: Parcela;
+  /** Posição da parcela no item (1, 2, …) e quantas o item tem */
+  n: number;
+  de: number;
+  subtotal: number;
+}
+
+/** Uma linha por parcela com consumo, ordenadas pelo código do item e depois pela ordem de lançamento */
+function parcelasDoEvento(ev: Evento, itensPorId: Map<string, ItemAta>): ParcelaDetalhada[] {
+  const out: ParcelaDetalhada[] = [];
+  for (const [itemId, l] of Object.entries(ev.linhas)) {
+    const it = itensPorId.get(itemId);
+    if (!it) continue;
+    const ps = parcelasDe(l).filter((p) => consumoParcela(p) > 0);
+    ps.forEach((p, i) => out.push({ it, p, n: i + 1, de: ps.length, subtotal: consumoParcela(p) * it.valorUnitario }));
+  }
+  return out.sort(
+    (a, b) => (Number(a.it.codigo) || 0) - (Number(b.it.codigo) || 0) || a.it.codigo.localeCompare(b.it.codigo) || a.n - b.n,
+  );
+}
+
+/** Itens do evento com algum consumo (o mesmo item com várias parcelas conta uma vez) */
+function itensNoEvento(ev: Evento): number {
+  return Object.values(ev.linhas).filter((l) => consumoLinha(l) > 0).length;
+}
+
+/** Total de linhas (parcelas com consumo) do evento */
+function linhasNoEvento(ev: Evento): number {
+  return Object.values(ev.linhas).reduce((s, l) => s + parcelasDe(l).filter((p) => consumoParcela(p) > 0).length, 0);
 }
 
 type Nivel = 'ok' | 'atencao' | 'critico' | 'esgotado';
@@ -1069,6 +1135,7 @@ function AppGestor({
           confirmadoEm: undefined,
           protocolo: '',
           orcamentoRecebidoEm: '',
+          valorProposta: undefined,
           linhas: JSON.parse(JSON.stringify(copiaDe.linhas)) as Record<string, LinhaEvento>,
           atualizadoEm: new Date().toISOString(),
         }
@@ -1730,13 +1797,36 @@ function SimuladorAba({
     return { disponivel, livre: disponivel - reservadoOutros, reservadoOutros };
   };
 
-  const setLinha = (itemId: string, patch: Partial<LinhaEvento>) =>
+  /** Altera uma parcela do item (0 = 1ª). Zerar a quantidade de um item com uma só parcela tira o item do evento. */
+  const setParcela = (itemId: string, idx: number, patch: Partial<Parcela>) =>
     atualizar(evento.id, (e) => {
       const atual = e.linhas[itemId] ?? { qtd: 0, diarias: diasEntre(e.dataInicio, e.dataFim) };
-      const nova = { ...atual, ...patch };
+      const ps = parcelasDe(atual);
+      if (!ps[idx]) return {};
+      ps[idx] = { ...ps[idx], ...patch };
       const novasLinhas = { ...e.linhas };
-      if (nova.qtd <= 0 && (patch.qtd !== undefined)) delete novasLinhas[itemId];
-      else novasLinhas[itemId] = nova;
+      if (ps.length === 1 && ps[0].qtd <= 0 && patch.qtd !== undefined) delete novasLinhas[itemId];
+      else novasLinhas[itemId] = linhaDeParcelas(ps);
+      return { linhas: novasLinhas };
+    });
+
+  /** Nova parcela do mesmo item, com as diárias do evento e quantidade a preencher */
+  const addParcela = (itemId: string) =>
+    atualizar(evento.id, (e) => {
+      const atual = e.linhas[itemId];
+      if (!atual) return {};
+      const ps = [...parcelasDe(atual), { qtd: 0, diarias: diasEntre(e.dataInicio, e.dataFim) }];
+      return { linhas: { ...e.linhas, [itemId]: linhaDeParcelas(ps) } };
+    });
+
+  const removerParcela = (itemId: string, idx: number) =>
+    atualizar(evento.id, (e) => {
+      const atual = e.linhas[itemId];
+      if (!atual) return {};
+      const ps = parcelasDe(atual).filter((_, i) => i !== idx);
+      const novasLinhas = { ...e.linhas };
+      if (ps.length === 0) delete novasLinhas[itemId];
+      else novasLinhas[itemId] = linhaDeParcelas(ps);
       return { linhas: novasLinhas };
     });
 
@@ -1776,7 +1866,7 @@ function SimuladorAba({
         (it) =>
           it.moduloId === m.id &&
           (!termo || `${it.codigo} ${it.descricao}`.toLowerCase().includes(termo)) &&
-          (!soSelecionados || (evento.linhas[it.id]?.qtd ?? 0) > 0),
+          (!soSelecionados || (!!evento.linhas[it.id] && parcelasDe(evento.linhas[it.id]).some((p) => (p.qtd || 0) > 0))),
       ),
     }))
     .filter((g) => g.itens.length > 0);
@@ -1785,7 +1875,7 @@ function SimuladorAba({
   const estaAberto = (id: string) => (filtrando ? true : abertos[id] ?? (resumo.porModulo.has(id) || false));
 
   const confirmar = () => {
-    if (Object.keys(evento.linhas).length === 0 || resumo.total <= 0) {
+    if (itensNoEvento(evento) === 0 || resumo.total <= 0) {
       avisar('Adicione itens ao evento antes de confirmar.', 'erro');
       return;
     }
@@ -1841,23 +1931,69 @@ function SimuladorAba({
   const aplicarDiarias = () => {
     atualizar(evento.id, (e) => {
       const novas: Record<string, LinhaEvento> = {};
-      for (const [k, l] of Object.entries(e.linhas)) novas[k] = { ...l, diarias: diasEvento };
+      for (const [k, l] of Object.entries(e.linhas)) novas[k] = linhaDeParcelas(parcelasDe(l).map((p) => ({ ...p, diarias: diasEvento })));
       return { linhas: novas };
     });
-    avisar(`Diárias de todos os itens ajustadas para ${diasEvento}.`);
+    avisar(`Diárias de todos os itens e parcelas ajustadas para ${diasEvento}.`);
   };
 
   const renderItem = (it: ItemAta) => {
     const l = evento.linhas[it.id];
-    const qtd = l?.qtd ?? 0;
-    const diarias = l?.diarias ?? diasEvento;
-    const pedido = qtd * diarias;
+    const ps: Parcela[] = l ? parcelasDe(l) : [{ qtd: 0, diarias: diasEvento }];
+    const varias = ps.length > 1;
+    const pedido = ps.reduce((acc, p) => acc + consumoParcela(p), 0);
+    const temItem = !!l && ps.some((p) => (p.qtd || 0) > 0);
     const s = saldoItem(it);
     const excede = !travado && pedido > s.disponivel;
     const excedeLivre = !travado && !excede && pedido > s.livre;
-    const nivel = nivelSaldo(s.disponivel - (qtd > 0 ? pedido : 0), it.qtdContratada);
+    const nivel = nivelSaldo(s.disponivel - pedido, it.qtdContratada);
+    const rotuloUn = it.unidade.toLowerCase().startsWith('diária') ? 'diárias' : 'un.';
+
+    const camposParcela = (p: Parcela, idx: number) => {
+      const qtd = p.qtd || 0;
+      const diarias = p.diarias ?? diasEvento;
+      const sub = consumoParcela(p) * it.valorUnitario;
+      const rot = varias ? ` (parcela ${idx + 1})` : '';
+      return (
+        <div className="flex shrink-0 items-end gap-2">
+          <label className="w-20">
+            <span className="mb-0.5 block text-[10px] font-medium uppercase tracking-wide text-slate-500">Qtd.</span>
+            <NumeroInput valor={qtd} onChange={(v) => setParcela(it.id, idx, { qtd: v })} disabled={travado} erro={excede} ariaLabel={`Quantidade do item ${it.codigo}${rot}`} />
+          </label>
+          <span className="pb-1.5 text-slate-400">×</span>
+          <label className="w-20">
+            <span className="mb-0.5 block text-[10px] font-medium uppercase tracking-wide text-slate-500">Diárias</span>
+            <NumeroInput
+              valor={qtd > 0 || varias ? diarias : 0}
+              onChange={(v) => setParcela(it.id, idx, { diarias: v, qtd: qtd || 1 })}
+              disabled={travado}
+              min={0}
+              erro={excede}
+              ariaLabel={`Diárias do item ${it.codigo}${rot}`}
+            />
+          </label>
+          <div className="w-28 pb-1 text-right">
+            <span className="block text-[10px] font-medium uppercase tracking-wide text-slate-500">Subtotal</span>
+            <span className={`text-sm font-semibold tabular-nums ${sub > 0 ? 'text-slate-900' : 'text-slate-300'}`}>{brl(sub)}</span>
+          </div>
+          {varias && (
+            <button
+              type="button"
+              onClick={() => removerParcela(it.id, idx)}
+              disabled={travado}
+              className="mb-1 rounded-md p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:invisible"
+              title={`Remover parcela ${idx + 1}`}
+              aria-label={`Remover parcela ${idx + 1} do item ${it.codigo}`}
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+      );
+    };
+
     return (
-      <div key={it.id} className={`px-4 py-3 sm:px-5 ${qtd > 0 ? 'bg-cremesp-50/40' : ''}`}>
+      <div key={it.id} className={`px-4 py-3 sm:px-5 ${temItem ? 'bg-cremesp-50/40' : ''}`}>
         <div className="flex flex-col gap-3 md:flex-row md:items-center">
           <div className="flex min-w-0 flex-1 items-start gap-2">
             <span className="mt-0.5 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-slate-600">{it.codigo}</span>
@@ -1873,28 +2009,51 @@ function SimuladorAba({
               </p>
             </div>
           </div>
-          <div className="flex shrink-0 items-end gap-2">
-            <label className="w-20">
-              <span className="mb-0.5 block text-[10px] font-medium uppercase tracking-wide text-slate-500">Qtd.</span>
-              <NumeroInput valor={qtd} onChange={(v) => setLinha(it.id, { qtd: v })} disabled={travado} erro={excede} ariaLabel={`Quantidade do item ${it.codigo}`} />
-            </label>
-            <span className="pb-1.5 text-slate-400">×</span>
-            <label className="w-20">
-              <span className="mb-0.5 block text-[10px] font-medium uppercase tracking-wide text-slate-500">Diárias</span>
-              <NumeroInput valor={qtd > 0 ? diarias : 0} onChange={(v) => setLinha(it.id, { diarias: v, qtd: qtd || 1 })} disabled={travado} min={0} erro={excede} ariaLabel={`Diárias do item ${it.codigo}`} />
-            </label>
-            <div className="w-28 pb-1 text-right">
-              <span className="block text-[10px] font-medium uppercase tracking-wide text-slate-500">Subtotal</span>
-              <span className={`text-sm font-semibold tabular-nums ${qtd > 0 ? 'text-slate-900' : 'text-slate-300'}`}>{brl(pedido * it.valorUnitario)}</span>
+          {varias ? (
+            <div className="w-28 shrink-0 self-end pb-1 text-right md:self-center">
+              <span className="block text-[10px] font-medium uppercase tracking-wide text-slate-500">Total do item</span>
+              <span className="text-sm font-semibold tabular-nums text-slate-900">{brl(pedido * it.valorUnitario)}</span>
             </div>
-          </div>
+          ) : (
+            camposParcela(ps[0], 0)
+          )}
         </div>
-        {qtd > 0 && (
+        {varias && (
+          <div className="mt-2 space-y-2 md:pl-9">
+            {ps.map((p, idx) => (
+              <div key={idx} className="flex flex-col gap-2 rounded-lg border border-slate-200 bg-white/70 px-3 py-2 md:flex-row md:items-end">
+                <label className="min-w-0 flex-1">
+                  <span className="mb-0.5 block text-[10px] font-medium uppercase tracking-wide text-slate-500">Parcela {idx + 1}</span>
+                  <input
+                    className={`${inputCls} h-8 py-1 text-sm`}
+                    placeholder="Descrição opcional (ex.: efetivo 4 diárias)"
+                    value={p.obs ?? ''}
+                    onChange={(e) => setParcela(it.id, idx, { obs: e.target.value })}
+                    disabled={travado}
+                    aria-label={`Descrição da parcela ${idx + 1} do item ${it.codigo}`}
+                  />
+                </label>
+                {camposParcela(p, idx)}
+              </div>
+            ))}
+          </div>
+        )}
+        {temItem && (
           <div className="mt-2 flex flex-wrap items-center gap-2 pl-0 md:pl-9">
             <span className="text-[11px] text-slate-500">
-              Consumo na Ata: <strong className="text-slate-700">{num(pedido)}</strong> {it.unidade.toLowerCase().startsWith('diária') ? 'diárias' : 'un.'} · restará{' '}
+              Consumo na Ata{varias ? ` (${ps.length} parcelas)` : ''}: <strong className="text-slate-700">{num(pedido)}</strong> {rotuloUn} · restará{' '}
               <strong className={ESTILO_NIVEL[nivel].texto}>{num(s.disponivel - pedido)}</strong>
             </span>
+            {!travado && (
+              <button
+                type="button"
+                onClick={() => addParcela(it.id)}
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-cremesp-700 hover:bg-cremesp-100"
+                title="Lança o mesmo item da Ata outra vez, com quantidade e diárias próprias"
+              >
+                <Plus className="h-3 w-3" /> Parcela deste item
+              </button>
+            )}
             {excede && (
               <span className="inline-flex items-center gap-1 rounded-md bg-rose-100 px-2 py-0.5 text-xs font-semibold text-rose-700">
                 <AlertTriangle className="h-3.5 w-3.5" /> Quantidade excede o saldo disponível na Ata! (máx. {num(Math.max(0, s.disponivel))})
@@ -2045,7 +2204,7 @@ function SimuladorAba({
                 Recolher
               </Botao>
               {!travado && Object.keys(evento.linhas).length > 0 && (
-                <Botao tamanho="sm" variante="fantasma" icone={<CalendarDays className="h-3.5 w-3.5" />} onClick={aplicarDiarias} title="Usa o número de dias do evento em todos os itens">
+                <Botao tamanho="sm" variante="fantasma" icone={<CalendarDays className="h-3.5 w-3.5" />} onClick={aplicarDiarias} title="Usa o número de dias do evento em todos os itens e em todas as parcelas">
                   Diárias = {diasEvento} em todos
                 </Botao>
               )}
@@ -2099,7 +2258,12 @@ function SimuladorAba({
               <p className="text-xs font-medium uppercase tracking-wide text-cremesp-200">Valor total do evento</p>
               <p className="mt-1 text-3xl font-semibold tabular-nums tracking-tight">{brl(resumo.total)}</p>
               <p className="mt-1 text-xs text-cremesp-200">
-                {Object.keys(evento.linhas).length} itens · {periodo(evento)}
+                {(() => {
+                  const ni = itensNoEvento(evento);
+                  const nl = linhasNoEvento(evento);
+                  return `${ni} ${ni === 1 ? 'item' : 'itens'}${nl > ni ? ` · ${nl} linhas` : ''}`;
+                })()}{' '}
+                · {periodo(evento)}
               </p>
             </div>
             <div className="space-y-4 p-5">
@@ -2147,6 +2311,36 @@ function SimuladorAba({
                   <span>Saldo da Ata após o evento</span>
                   <span className="font-semibold tabular-nums text-slate-800">{brl(saldoAntes - resumo.total)}</span>
                 </div>
+              </div>
+
+              <div className="rounded-lg border border-slate-200 p-3">
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-500">
+                  <span title="Só para conferência: o saldo da Ata é sempre abatido por Qtd. × Diárias × preço da Ata">Valor da proposta do fornecedor</span>
+                  <input
+                    type="number"
+                    inputMode="decimal"
+                    min={0}
+                    step={0.01}
+                    placeholder="opcional"
+                    className={`${inputCls} h-8 w-32 py-1 text-right text-sm tabular-nums`}
+                    value={evento.valorProposta ? evento.valorProposta : ''}
+                    onChange={(e) => {
+                      const v = e.target.value === '' ? 0 : Number(e.target.value);
+                      atualizar(evento.id, { valorProposta: Number.isFinite(v) && v > 0 ? v : undefined });
+                    }}
+                    aria-label="Valor total da proposta do fornecedor, para conferência"
+                  />
+                </label>
+                {!!evento.valorProposta && (() => {
+                  const dif = Math.round((evento.valorProposta - resumo.total) * 100) / 100;
+                  return (
+                    <p className={`mt-1.5 text-right text-xs ${dif === 0 ? 'text-emerald-700' : 'text-amber-700'}`}>
+                      {dif === 0
+                        ? 'Confere com o total calculado.'
+                        : `Diferença de ${brl(Math.abs(dif))} ${dif > 0 ? 'a mais' : 'a menos'} na proposta.`}
+                    </p>
+                  );
+                })()}
               </div>
 
               {resumo.excedidos.length > 0 && (
@@ -2241,19 +2435,18 @@ function OrdemAba({
   const tituloDoc = ehOS ? 'ORDEM DE SERVIÇO / FORNECIMENTO' : 'ORDEM DE ORÇAMENTO';
 
   const grupos = (() => {
-    const porModulo = new Map<string, { it: ItemAta; l: LinhaEvento; subtotal: number }[]>();
-    for (const [itemId, l] of Object.entries(evento.linhas)) {
-      const it = itensPorId.get(itemId);
-      if (!it || consumoLinha(l) <= 0) continue;
-      const lista = porModulo.get(it.moduloId) ?? [];
-      lista.push({ it, l, subtotal: consumoLinha(l) * it.valorUnitario });
-      porModulo.set(it.moduloId, lista);
+    // Uma linha por parcela: o mesmo item da Ata pode aparecer mais de uma vez, com qtd. e diárias próprias
+    const porModulo = new Map<string, ParcelaDetalhada[]>();
+    for (const x of parcelasDoEvento(evento, itensPorId)) {
+      const lista = porModulo.get(x.it.moduloId) ?? [];
+      lista.push(x);
+      porModulo.set(x.it.moduloId, lista);
     }
     const ordem = [...modulos.map((m) => m.id), ...[...porModulo.keys()].filter((k) => !modulos.some((m) => m.id === k))];
     return ordem
       .filter((id) => porModulo.has(id))
       .map((id) => {
-        const linhasMod = porModulo.get(id)!.sort((a, b) => Number(a.it.codigo) - Number(b.it.codigo) || a.it.codigo.localeCompare(b.it.codigo));
+        const linhasMod = porModulo.get(id)!;
         return {
           nome: modulos.find((m) => m.id === id)?.nome ?? 'Outros',
           linhas: linhasMod,
@@ -2278,8 +2471,8 @@ function OrdemAba({
     for (const g of grupos) {
       linhasTxt.push('');
       linhasTxt.push(`*▸ ${g.nome.toUpperCase()}*`);
-      for (const { it, l, subtotal } of g.linhas) {
-        linhasTxt.push(`• Item ${it.codigo} – ${it.descricao}`);
+      for (const { it, p: l, n, de, subtotal } of g.linhas) {
+        linhasTxt.push(`• Item ${it.codigo} – ${it.descricao}${de > 1 ? ` (parcela ${n} de ${de}${l.obs ? `: ${l.obs}` : ''})` : ''}`);
         linhasTxt.push(`   ${num(l.qtd)} × ${num(l.diarias)} ${l.diarias === 1 ? 'diária' : 'diárias'} × ${brl(it.valorUnitario)} = ${brl(subtotal)}`);
       }
       linhasTxt.push(`   _Subtotal: ${brl(g.subtotal)}_`);
@@ -2430,10 +2623,18 @@ function OrdemAba({
                     {g.nome}
                   </td>
                 </tr>
-                {g.linhas.map(({ it, l, subtotal }) => (
-                  <tr key={it.id}>
+                {g.linhas.map(({ it, p: l, n, de, subtotal }) => (
+                  <tr key={`${it.id}-${n}`}>
                     <td className="border border-slate-300 px-2 py-1 text-center tabular-nums">{it.codigo}</td>
-                    <td className="border border-slate-300 px-2 py-1">{it.descricao}</td>
+                    <td className="border border-slate-300 px-2 py-1">
+                      {it.descricao}
+                      {de > 1 && (
+                        <span className="block text-[10px] text-slate-500">
+                          Parcela {n} de {de}
+                          {l.obs ? ` · ${l.obs}` : ''}
+                        </span>
+                      )}
+                    </td>
                     <td className="whitespace-nowrap border border-slate-300 px-2 py-1 text-center">{it.unidade}</td>
                     <td className="border border-slate-300 px-2 py-1 text-right tabular-nums">{num(l.qtd)}</td>
                     <td className="border border-slate-300 px-2 py-1 text-right tabular-nums">{num(l.diarias)}</td>
@@ -2545,7 +2746,8 @@ interface LinhaRelatorio {
   total: number;
   diarias: number;
   porModulo: Map<string, number>;
-  itens: { it: ItemAta; l: LinhaEvento; subtotal: number }[];
+  /** Uma entrada por parcela (o mesmo item pode aparecer mais de uma vez) */
+  itens: { it: ItemAta; l: Parcela; n: number; de: number; subtotal: number }[];
 }
 
 function RelatoriosAba({
@@ -2576,15 +2778,11 @@ function RelatoriosAba({
           const porModulo = new Map<string, number>();
           let total = 0;
           let diarias = 0;
-          for (const [itemId, l] of Object.entries(ev.linhas)) {
-            const it = itensPorId.get(itemId);
-            const c = consumoLinha(l);
-            if (!it || c <= 0) continue;
-            const subtotal = c * it.valorUnitario;
+          for (const { it, p, n, de, subtotal } of parcelasDoEvento(ev, itensPorId)) {
             total += subtotal;
-            diarias += c;
+            diarias += consumoParcela(p);
             porModulo.set(it.moduloId, (porModulo.get(it.moduloId) ?? 0) + subtotal);
-            itens.push({ it, l, subtotal });
+            itens.push({ it, l: p, n, de, subtotal });
           }
           return { ev, total, diarias, porModulo, itens };
         })
@@ -2646,7 +2844,7 @@ function RelatoriosAba({
     for (const l of doRecorte)
       for (const { it, l: li, subtotal } of l.itens) {
         const x = mapa.get(it.id) ?? { it, qtd: 0, valor: 0 };
-        x.qtd += consumoLinha(li);
+        x.qtd += consumoParcela(li);
         x.valor += subtotal;
         mapa.set(it.id, x);
       }
@@ -2660,7 +2858,7 @@ function RelatoriosAba({
     const cab = ['Período', 'OS', 'Protocolo Cremesp', 'Evento', 'Início', 'Término', 'Local', 'Etapa', 'Módulo', 'Item', 'Descrição', 'Unidade', 'Qtd.', 'Diárias', 'Valor unitário', 'Subtotal'];
     const rows = [cab.map(esc).join(';')];
     for (const l of doRecorte)
-      for (const { it, l: li, subtotal } of l.itens)
+      for (const { it, l: li, n, de, subtotal } of l.itens)
         rows.push(
           [
             esc(rotuloPeriodo(chavePeriodo(l.ev.dataInicio, gran), gran)),
@@ -2673,7 +2871,7 @@ function RelatoriosAba({
             esc(infoEtapa(etapaDe(l.ev)).rotulo),
             esc(nomesModulo.get(it.moduloId) ?? ''),
             esc(it.codigo),
-            esc(it.descricao),
+            esc(de > 1 ? `${it.descricao} (parcela ${n} de ${de}${li.obs ? `: ${li.obs}` : ''})` : it.descricao),
             esc(it.unidade),
             dec(li.qtd),
             dec(li.diarias),
@@ -3445,7 +3643,7 @@ function ConfigAba({
   const setItem = (id: string, patch: Partial<ItemAta>) => setBase((b) => ({ ...b, itens: b.itens.map((i) => (i.id === id ? { ...i, ...patch } : i)) }));
   const setModulo = (id: string, patch: Partial<Modulo>) => setBase((b) => ({ ...b, modulos: b.modulos.map((m) => (m.id === id ? { ...m, ...patch } : m)) }));
 
-  const usoEmEventos = (itemId: string) => eventos.filter((e) => (e.linhas[itemId]?.qtd ?? 0) > 0);
+  const usoEmEventos = (itemId: string) => eventos.filter((e) => !!e.linhas[itemId] && consumoLinha(e.linhas[itemId]) > 0);
 
   const adicionarModulo = () => {
     const nome = novoModulo.trim();
@@ -4372,7 +4570,7 @@ interface RegistroAssinatura {
   conteudo: {
     ata?: { numero?: string; fornecedor?: string; cnpj?: string };
     evento?: { os?: string; nome?: string; dataInicio?: string; dataFim?: string; local?: string };
-    itens?: { codigo: string; descricao: string; unidade: string; qtd: number; diarias: number; valorUnitario: number; subtotal: number }[];
+    itens?: { codigo: string; descricao: string; unidade: string; qtd: number; diarias: number; valorUnitario: number; subtotal: number; obs?: string }[];
     total?: number;
     anexos?: Anexo[];
     observacoes?: string;
@@ -4627,7 +4825,7 @@ function htmlComprovante(r: RegistroAssinatura, verif: { registroIntegro: boolea
   const itens = (c.itens ?? [])
     .map(
       (i) =>
-        `<tr><td>${escHtml(i.codigo)}</td><td>${escHtml(i.descricao)}<br><small>${escHtml(i.unidade)}</small></td><td class="n">${escHtml(num(i.qtd))}</td><td class="n">${escHtml(num(i.diarias))}</td><td class="n">${escHtml(brl(i.valorUnitario))}</td><td class="n">${escHtml(brl(i.subtotal))}</td></tr>`,
+        `<tr><td>${escHtml(i.codigo)}</td><td>${escHtml(i.descricao)}<br><small>${escHtml(i.unidade)}${i.obs ? ` · ${escHtml(i.obs)}` : ''}</small></td><td class="n">${escHtml(num(i.qtd))}</td><td class="n">${escHtml(num(i.diarias))}</td><td class="n">${escHtml(brl(i.valorUnitario))}</td><td class="n">${escHtml(brl(i.subtotal))}</td></tr>`,
     )
     .join('');
   const anexos = (c.anexos ?? []).map((a) => `<li>${escHtml(a.nome)} (${escHtml(tamanhoArquivo(a.tamanho))})${a.sha256 ? `<br><code>SHA-256 ${escHtml(a.sha256)}</code>` : ''}</li>`).join('');
@@ -4887,12 +5085,9 @@ function PortalFornecedor({ cliente, email, inicial }: { cliente: SupabaseClient
 
   const linhas = useMemo(() => {
     if (!evento) return [];
-    return Object.entries(evento.linhas)
-      .map(([itemId, l]) => ({ it: itensPorId.get(itemId), l }))
-      .filter((x): x is { it: ItemAta; l: LinhaEvento } => !!x.it && consumoLinha(x.l) > 0)
-      .sort((a, b) => (Number(a.it.codigo) || 0) - (Number(b.it.codigo) || 0) || a.it.codigo.localeCompare(b.it.codigo));
+    return parcelasDoEvento(evento, itensPorId);
   }, [evento, itensPorId]);
-  const total = linhas.reduce((s, x) => s + consumoLinha(x.l) * x.it.valorUnitario, 0);
+  const total = linhas.reduce((s, x) => s + x.subtotal, 0);
 
   const agir = async (acao: AcaoFornecedor, assinatura?: DadosAssinatura): Promise<boolean> => {
     if (!evento) return false;
@@ -5134,19 +5329,20 @@ function PortalFornecedor({ cliente, email, inicial }: { cliente: SupabaseClient
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {linhas.map(({ it, l }) => (
-                          <tr key={it.id}>
+                        {linhas.map(({ it, p: l, n, de, subtotal }) => (
+                          <tr key={`${it.id}-${n}`}>
                             <td className="px-5 py-2.5 tabular-nums text-slate-500">{it.codigo}</td>
                             <td className="px-3 py-2.5">
                               <p className="text-slate-800">{it.descricao}</p>
                               <p className="text-xs text-slate-400">
                                 {modulosPorId.get(it.moduloId)?.nome ?? ''} · {it.unidade}
+                                {de > 1 && ` · parcela ${n} de ${de}${l.obs ? `: ${l.obs}` : ''}`}
                               </p>
                             </td>
                             <td className="px-3 py-2.5 text-right tabular-nums">{num(l.qtd)}</td>
                             <td className="px-3 py-2.5 text-right tabular-nums">{num(l.diarias)}</td>
                             <td className="px-3 py-2.5 text-right tabular-nums">{brl(it.valorUnitario)}</td>
-                            <td className="px-5 py-2.5 text-right font-medium tabular-nums">{brl(consumoLinha(l) * it.valorUnitario)}</td>
+                            <td className="px-5 py-2.5 text-right font-medium tabular-nums">{brl(subtotal)}</td>
                           </tr>
                         ))}
                         {linhas.length === 0 && (
